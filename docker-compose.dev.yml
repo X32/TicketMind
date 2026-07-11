@@ -1,0 +1,90 @@
+# TicketMind 开发环境编排（CPU 版，不起 vLLM/TEI）
+#
+# 启动：  docker compose -f docker-compose.dev.yml up --build
+# 迁移：  docker compose -f docker-compose.dev.yml exec app alembic upgrade head
+# 关闭：  docker compose -f docker-compose.dev.yml down
+# 清卷：  docker compose -f docker-compose.dev.yml down -v   # ⚠ 会删 PG 数据
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16      # 自带 pgvector 扩展
+    container_name: ticketmind-postgres
+    environment:
+      POSTGRES_DB: ticketmind
+      POSTGRES_USER: ticketmind
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketmind_dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ticketmind -d ticketmind"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: ticketmind-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    container_name: ticketmind-app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    env_file: .env
+    environment:
+      # 容器内通过服务名访问其它容器
+      POSTGRES_DSN: postgresql://ticketmind:${POSTGRES_PASSWORD:-ticketmind_dev}@postgres:5432/ticketmind
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      UPLOAD_DIR: /data/uploads
+    volumes:
+      - "./app:/code/app"
+      - "./data:/data"
+      - "./alembic:/code/alembic"
+      - "./alembic.ini:/code/alembic.ini"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    container_name: ticketmind-worker
+    command: celery -A app.workers.celery_app worker -l info --concurrency=2
+    env_file: .env
+    environment:
+      POSTGRES_DSN: postgresql://ticketmind:${POSTGRES_PASSWORD:-ticketmind_dev}@postgres:5432/ticketmind
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      UPLOAD_DIR: /data/uploads
+    volumes:
+      - "./app:/code/app"
+      - "./data:/data"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  redis_data:
