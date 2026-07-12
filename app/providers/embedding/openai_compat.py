@@ -1,6 +1,7 @@
 """OpenAI 兼容 Embedding Provider。
 
 适配范围（同一套代码，仅 .env 切 base_url）：
+  - 自建 Infinity：  http://infinity:7997/v1（dev/prod 默认，OpenAI 兼容，走 /v1/embeddings）
   - OpenAI 官方：    https://api.openai.com/v1
   - SiliconFlow：    https://api.siliconflow.cn/v1
   - 智谱 GLM：       https://open.bigmodel.cn/api/paas/v4

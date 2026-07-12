@@ -2,7 +2,6 @@
 
 > 企业级智能服务台 Agent 平台。
 >
->
 >> 定位：**企业内部知识库 + 工单（IT/HR/Ops Helpdesk）** 的多智能体系统
 >> 交付目标：① 真实可落地（完整架构 +代码骨架+本地部署文档）
 >>
@@ -17,7 +16,6 @@
 ---
 
 ## 文档
-
 
 ---
 
@@ -47,7 +45,7 @@
        ▼                                             ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │             Provider 抽象层（EmbeddingProvider）                 │
-│   OpenAICompatProvider (远程) / MockEmbeddingProvider (本地)     │
+│   OpenAICompatProvider (Infinity / 远程 API) / Mock (测试)       │
 └────────────────────────────┬────────────────────────────────────┘
                              │ SQL + vector
 ┌────────────────────────────▼────────────────────────────────────┐
@@ -58,7 +56,7 @@
 
 **关键设计**：
 
-- **Provider 抽象层** 让 dev（远程 API）/ prod（vLLM/TEI）切换只改 `.env`，代码零改动
+- **Provider 抽象层** 让 dev（本地 Infinity / 远程 API）/ prod（vLLM + Infinity）切换只改 `.env`，代码零改动
 - **父子块结构**：子块用于精准召回（cosine 检索），父块用于上下文还原（避免答案被截断）
 - **表格整块保留**：表格作为整体入库，不被字符切散
 - **HNSW + halfvec**：pgvector 推荐，召回高、显存减半
@@ -70,9 +68,10 @@
 需要：Docker Desktop 或 OrbStack 已启动。
 
 ```bash
-# 1. 复制环境变量模板，填入 SiliconFlow / GLM / OpenAI API Key
+# 1. 复制环境变量模板
 cp .env.example .env
-# 编辑 .env 把 EMB_API_KEY 改成真实值
+# Embedding 默认走本地 Infinity（无需 API Key，首次会下载 bge-m3 ~2.3GB）
+# 如改用远程 API：把 EMB_API_BASE 指向 SiliconFlow / GLM / OpenAI 并填 EMB_API_KEY
 
 # 2. 一键启动 postgres + redis + app + worker
 docker compose -f docker-compose.dev.yml up --build
@@ -122,6 +121,93 @@ pytest tests/integration -v -m integration
 
 ---
 
+## 单卡部署（24G GPU 生产环境）
+
+> **当前状态**：dev 环境已起本地 Infinity 跑 bge-m3（dense，CPU）；LLM 推理（vLLM）仍为 Week 3+ 目标。以下为单卡 GPU 生产部署方案——embedding 选 Infinity（dense 已可用，sparse / ColBERT 走 Week 2 混合检索），LLM 选 vLLM。
+
+### 显存预算（单张 RTX 4090 / A10 24G）
+
+| 组件                | 显存                                      |
+| ------------------- | ----------------------------------------- |
+| bge-m3（embedding） | ~2.5 GB                                   |
+| bge-reranker-v2-m3  | ~2.5 GB                                   |
+| 检索小计            | ~5 GB                                     |
+| Qwen3-14B AWQ-INT4  | ~9 GB                                     |
+| KV cache + 激活     | ~6-8 GB                                   |
+| **合计**      | **~20-22 GB ✅ 单张 4090/A10 可装** |
+
+### 显存估算公式
+
+```
+VRAM(GB) ≈ params(B) × bytes_per_param × (1.15~1.3)
+           FP16=2 │ INT8/FP8=1 │ INT4=0.5
+           (短上下文 +15~30% 开销；长上下文/高并发再加 30~50%)
+
+INT4 实测总量（权重 + KV cache + 激活）：
+   7-8B  INT4 ≈ 6~7 GB     → 8GB+ 卡 / 4090 余量充足
+   14B   INT4 ≈ 9~10 GB    → 4090/A10 24G 轻松
+   32B   INT4 ≈ 22 GB      → 4090 极限（需压 max_model_len）
+   70B   INT4 ≈ 46 GB      → 单卡需 L40S 48G / 或 2 卡
+```
+
+对比：Qwen3-14B FP16 = 28 GB 权重，24G 卡塞不下 → **量化的必要性**。
+
+### vLLM 部署（LLM 推理）
+
+```bash
+vllm serve Qwen/Qwen3-14B-AWQ \
+  --quantization awq \
+  --enable-prefix-caching \
+  --kv-cache-dtype fp8 \
+  --gpu-memory-utilization 0.9 \
+  --max-model-len 8192 \
+  --tool-call-parser hermes
+```
+
+- **PagedAttention**：KV cache 分页管理，消除碎片
+- **Continuous Batching**：请求动态拼批，吞吐数倍于静态批
+- **Prefix Caching**：RAG 场景 system prompt + 检索 context 高度重复，命中后 TTFT 显著下降
+- **FP8 KV cache**：同显存放 ~2x 上下文
+
+### Infinity 部署（Embedding + Rerank）
+
+```bash
+# Embedding（bge-m3，OpenAI 兼容 POST /v1/embeddings）
+docker run -d --gpus all -p 7997:7997 \
+  -v $PWD/hf_cache:/root/.cache/huggingface \
+  michaelfeil/infinity:latest \
+  v2 --model-id BAAI/bge-m3 --port 7997
+
+# Reranker
+docker run -d --gpus all -p 7998:7998 \
+  -v $PWD/hf_cache:/root/.cache/huggingface \
+  michaelfeil/infinity:latest \
+  v2 --model-id BAAI/bge-reranker-v2-m3 --port 7998
+```
+
+- **Infinity 选型理由**：Rust 动态批处理核心 + Python 模型层，OpenAI 兼容端点开箱即用；模型覆盖广（embedding / rerank / classification / image），对 bge-m3 有专门优化（GPU 2–3× 提速）；Apache 2.0
+- **为什么不用 TEI**：TEI 拿不到 bge-m3 的 sparse / ColBERT 多路输出；Infinity 是目前最接近支持三路的开源后端（sparse 仍在迭代，落地前需核实当前版本）
+- **避坑**：不要用 `sentence-transformers + FastAPI` 上生产（无动态批处理、GIL 瓶颈、无背压）
+- **bge-m3 隐藏价值**：一个模型同时出 dense + sparse + ColBERT，中文 KB 产品编号/人名/数字等精确词匹配特别需要 sparse 路（Week 2 混合检索启用）
+
+### 性能目标与成本对比
+
+| 指标                 | 含义          | 目标                                                                 |
+| -------------------- | ------------- | -------------------------------------------------------------------- |
+| **TTFT**       | 首 token 延迟 | < 300 ms（prefix cache 命中时）                                      |
+| **TPOT**       | 每 token 延迟 | 单卡扛 N 并发工单                                                    |
+| **Throughput** | tokens/s      | vLLM 自带`benchmark_throughput.py` / `benchmark_serving.py` 实测 |
+
+**成本对比**：本地 INT4 单卡 vs 按 token 调 API，**单工单推理成本 ≈ 1/8**。
+
+### 配套可观测
+
+- **Prometheus + Grafana**：采 vLLM `/metrics`（TTFT / TPOT / KV cache 占用 / prefix cache 命中率）
+- **Langfuse**（自建）：`@observe()` 给 Agent 每步打 span，看一条工单的完整 trace
+- **LiteLLM 网关**：放 vLLM 前面，按 token（TPM）而非请求数限流 + 成本归集
+
+---
+
 ## 项目结构
 
 ```
@@ -157,7 +243,7 @@ ticketmind/
 │   └── integration/                 # 集成测（testcontainers）
 ├── scripts/
 │   └── smoke_test.py                # 端到端冒烟脚本
-├── docker-compose.dev.yml           # postgres + redis + app + worker
+├── docker-compose.dev.yml           # postgres + redis + infinity + app + worker
 ├── Dockerfile                       # Python 3.12-slim + poppler + tesseract
 ├── pyproject.toml                   # 依赖与 ruff/pytest/mypy 配置
 └── .env.example                     # 环境变量模板
